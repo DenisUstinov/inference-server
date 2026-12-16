@@ -14,7 +14,7 @@ Self-hosted inference-сервер, выставляющий изолирова�
     cd /opt/inference-server
     sudo HF_TOKEN="<HF Read token>" ./bootstrap.sh
 
-Устанавливает системные зависимости, окружения моделей, все веса (17 моделей rembg, 6 размеров whisperx, align en/ru, pipeline диаризации pyannote — лицензии должны быть приняты на HuggingFace заранее), прогревает кэши, регистрирует и запускает systemd-сервис на порту 18812. Токен (тип Read) нужен только на время установки, на диске не хранится. Установка занимает 1.5–2 часа.
+Устанавливает системные зависимости, окружения и все веса моделей, объявленных в models.manifest.toml, прогревает кэши, регистрирует и запускает systemd-сервис на порту 18812. Для gated-моделей лицензии должны быть приняты на Hugging Face заранее. Токен (тип Read) нужен только на время установки, на диске не хранится. Установка занимает 1.5–2 часа.
 
 ## Использование
 На клиентской машине:
@@ -22,35 +22,17 @@ Self-hosted inference-сервер, выставляющий изолирова�
     uv venv ~/rpc-client --python 3.12
     uv pip install --python ~/rpc-client/bin/python rpyc==6.0.2
 
-Контракт методов (бинарные данные — bytes, структурные результаты — JSON-строки):
-
-    ping() -> str
-    list_methods() -> list[str]
-
-    text_to_speech, create_voice_clone_prompt — контракт и параметры: models/omnivoice/README.md
-
-    generate_music — контракт и параметры: models/stable-audio/README.md
-
-    remove_background — контракт и параметры: models/rembg/README.md
-
-    interpolate_video — контракт и параметры: models/rife/README.md
-
-    transcribe_audio — контракт и параметры: models/whisperx/README.md
-
-    estimate_depth — контракт и параметры: models/depth-anything/README.md
-
-    detect_scenes — контракт и параметры: models/transnetv2/README.md
+Список доступных методов возвращает list_methods(). Контракт и параметры каждого метода — в README.md каталога соответствующей модели из models.manifest.toml. Бинарные данные — bytes, структурные результаты — JSON-строки.
 
 Общие границы: текст <= 10000 символов, payload <= 512 МБ.
 
 Пример:
 
-    import json
     import rpyc
 
     conn = rpyc.connect('<SERVER_IP>', 18812, config={'sync_request_timeout': 7200})
-    wav = bytes(conn.root.text_to_speech('Hello world'))
-    result = json.loads(bytes(conn.root.transcribe_audio(wav, 'en')))
+    assert conn.root.ping() == 'pong'
+    print(conn.root.list_methods())
 
 sync_request_timeout — не меньше максимального timeout_seconds манифеста (7200 с); job не отменяется при разрыве соединения, слепые ретраи запрещены.
 

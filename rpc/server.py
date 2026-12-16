@@ -40,6 +40,11 @@ REMBG_MODELS = (
 )
 MAX_BATCH_TEXTS = 32
 MAX_LORAS = 4
+DEVICES = ('cpu', 'cuda')
+CODET5_VOCAB_SIZE = 32100
+FREDT5_VOCAB_SIZE = 50364
+QUESTION_TYPES = ('choice', 'score', 'noul')
+RUBERT_STS_EMBEDDING_DIM = 312
 
 JOB_SLOT = threading.Semaphore(1)
 
@@ -63,6 +68,14 @@ def validate_optional_text(text: str | None) -> str | None:
     return validate_text(str(text))
 
 
+def validate_optional_str(value: str | None, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f'{name} must be a str')
+    return validate_text(value)
+
+
 def validate_choice(value: str, allowed: tuple[str, ...], name: str) -> str:
     if value not in allowed:
         raise ValueError(f'{name} must be one of {list(allowed)}')
@@ -73,6 +86,68 @@ def validate_range(value: float, low: float, high: float, name: str) -> float:
     if not low <= value <= high:
         raise ValueError(f'{name} must be between {low} and {high}')
     return value
+
+
+def validate_bool(value: bool, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f'{name} must be a bool')
+    return value
+
+
+def validate_int(value: int, low: int, high: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f'{name} must be an int')
+    return int(validate_range(value, low, high, name))
+
+
+def validate_float(value: float, low: float, high: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'{name} must be a float')
+    return float(validate_range(value, low, high, name))
+
+
+def validate_bad_words_ids(value: str | None, max_token_id: int) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('bad_words_ids must be a str')
+    validate_text(value)
+    if not value:
+        raise ValueError('bad_words_ids must not be empty')
+    for group in value.split(';'):
+        for part in group.split(','):
+            if not part.isascii() or not part.isdigit():
+                raise ValueError('bad_words_ids must be "id1,id2;id3,id4" with decimal token ids')
+            validate_range(int(part), 0, max_token_id, 'bad_words_ids')
+    return value
+
+
+def validate_questions(value: str) -> dict:
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        raise ValueError('questions must be valid JSON') from None
+    if not isinstance(parsed, dict) or not parsed:
+        raise ValueError('questions must be a non-empty JSON object')
+    for name, question in parsed.items():
+        if not isinstance(question, dict):
+            raise ValueError(f'question {name!r} must be a JSON object')
+        kind = question.get('type')
+        if kind not in QUESTION_TYPES:
+            raise ValueError(f'question {name!r} type must be one of {list(QUESTION_TYPES)}')
+        instructions = question.get('instructions')
+        if instructions is not None and not isinstance(instructions, str):
+            raise ValueError(f'question {name!r} instructions must be a str')
+        criteria = question.get('criteria')
+        if kind == 'choice':
+            if not isinstance(criteria, dict) or not 2 <= len(criteria) <= 255:
+                raise ValueError(f'question {name!r} criteria must be an object with 2..255 options')
+        elif kind == 'score':
+            if not isinstance(criteria, list) or not 2 <= len(criteria) <= 10:
+                raise ValueError(f'question {name!r} criteria must be an array with 2..10 levels')
+        elif instructions is None and criteria is None:
+            raise ValueError(f'question {name!r} requires instructions or criteria')
+    return parsed
 
 
 class InferenceService(rpyc.Service):
@@ -651,6 +726,302 @@ class InferenceService(rpyc.Service):
             input_path = in_dir / 'input.mp4'
             input_path.write_bytes(video)
             return ['--input', str(input_path), '--output', str(output_path), '--threshold', str(threshold)]
+
+        return self._run_job(model, prepare, 'result.json')
+
+    def exposed_compare_texts(
+        self,
+        text1: str,
+        text2: str,
+        batch_size: int = 32,
+        device: str = 'cpu',
+        prompt: str | None = None,
+        prompt_name: str | None = None,
+        truncate_dim: int | None = None,
+        normalize_embeddings: bool = True,
+        show_progress_bar: bool = False,
+    ) -> bytes:
+        if not isinstance(text1, str):
+            raise ValueError('text1 must be a str')
+        if not isinstance(text2, str):
+            raise ValueError('text2 must be a str')
+        text1 = validate_text(text1)
+        text2 = validate_text(text2)
+        if not text1.strip():
+            raise ValueError('text1 must not be empty')
+        if not text2.strip():
+            raise ValueError('text2 must not be empty')
+        validate_int(batch_size, 1, 128, 'batch_size')
+        validate_choice(device, DEVICES, 'device')
+        prompt = validate_optional_str(prompt, 'prompt')
+        prompt_name = validate_optional_str(prompt_name, 'prompt_name')
+        if truncate_dim is not None:
+            validate_int(truncate_dim, 1, RUBERT_STS_EMBEDDING_DIM, 'truncate_dim')
+        validate_bool(normalize_embeddings, 'normalize_embeddings')
+        validate_bool(show_progress_bar, 'show_progress_bar')
+        model = find_model_by_method('compare_texts')
+
+        def prepare(in_dir: Path, output_path: Path) -> list[str]:
+            input_path = in_dir / 'input.json'
+            input_path.write_text(
+                json.dumps({'text1': text1, 'text2': text2}, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            arguments = [
+                '--input', str(input_path),
+                '--output', str(output_path),
+                '--batch-size', str(batch_size),
+                '--device', device,
+                '--normalize-embeddings', str(normalize_embeddings).lower(),
+                '--show-progress-bar', str(show_progress_bar).lower(),
+            ]
+            if prompt is not None:
+                arguments.extend(['--prompt', prompt])
+            if prompt_name is not None:
+                arguments.extend(['--prompt-name', prompt_name])
+            if truncate_dim is not None:
+                arguments.extend(['--truncate-dim', str(truncate_dim)])
+            return arguments
+
+        return self._run_job(model, prepare, 'result.json')
+
+    def exposed_summarize_text(
+        self,
+        text: str,
+        max_length: int | None = None,
+        min_length: int | None = None,
+        num_beams: int = 5,
+        repetition_penalty: float = 1.0,
+        do_sample: bool = False,
+        top_p: float = 0.9,
+        temperature: float = 1.0,
+        top_k: int = 50,
+        early_stopping: bool = False,
+        length_penalty: float = 1.0,
+        encoder_no_repeat_ngram_size: int = 0,
+        bad_words_ids: str | None = None,
+        forced_bos_token_id: int | None = None,
+        forced_eos_token_id: int | None = None,
+        remove_invalid_values: bool = False,
+        min_new_tokens: int | None = 17,
+        max_new_tokens: int | None = 200,
+        no_repeat_ngram_size: int = 4,
+    ) -> bytes:
+        if not isinstance(text, str):
+            raise ValueError('text must be a str')
+        text = validate_text(text)
+        if not text.strip():
+            raise ValueError('text must not be empty')
+        if max_length is not None:
+            validate_int(max_length, 1, 2000, 'max_length')
+        if min_length is not None:
+            validate_int(min_length, 0, 2000, 'min_length')
+        validate_int(num_beams, 1, 20, 'num_beams')
+        validate_float(repetition_penalty, 0.5, 50.0, 'repetition_penalty')
+        validate_bool(do_sample, 'do_sample')
+        validate_float(top_p, 0.0, 1.0, 'top_p')
+        validate_float(temperature, 0.01, 100.0, 'temperature')
+        validate_int(top_k, 0, 1000, 'top_k')
+        validate_bool(early_stopping, 'early_stopping')
+        validate_float(length_penalty, -10.0, 10.0, 'length_penalty')
+        validate_int(encoder_no_repeat_ngram_size, 0, 100, 'encoder_no_repeat_ngram_size')
+        bad_words_ids = validate_bad_words_ids(bad_words_ids, FREDT5_VOCAB_SIZE - 1)
+        if forced_bos_token_id is not None:
+            validate_int(forced_bos_token_id, 0, FREDT5_VOCAB_SIZE - 1, 'forced_bos_token_id')
+        if forced_eos_token_id is not None:
+            validate_int(forced_eos_token_id, 0, FREDT5_VOCAB_SIZE - 1, 'forced_eos_token_id')
+        validate_bool(remove_invalid_values, 'remove_invalid_values')
+        if min_new_tokens is not None:
+            validate_int(min_new_tokens, 0, 2000, 'min_new_tokens')
+        if max_new_tokens is not None:
+            validate_int(max_new_tokens, 1, 2000, 'max_new_tokens')
+        validate_int(no_repeat_ngram_size, 0, 100, 'no_repeat_ngram_size')
+        model = find_model_by_method('summarize_text')
+
+        def prepare(in_dir: Path, output_path: Path) -> list[str]:
+            input_path = in_dir / 'input.txt'
+            input_path.write_text(text, encoding='utf-8')
+            arguments = [
+                '--input', str(input_path),
+                '--output', str(output_path),
+                '--num-beams', str(num_beams),
+                '--repetition-penalty', str(repetition_penalty),
+                '--top-p', str(top_p),
+                '--temperature', str(temperature),
+                '--top-k', str(top_k),
+                '--length-penalty', str(length_penalty),
+                '--encoder-no-repeat-ngram-size', str(encoder_no_repeat_ngram_size),
+                '--no-repeat-ngram-size', str(no_repeat_ngram_size),
+                '--early-stopping', str(early_stopping).lower(),
+                '--remove-invalid-values', str(remove_invalid_values).lower(),
+            ]
+            if max_length is not None:
+                arguments.extend(['--max-length', str(max_length)])
+            if min_length is not None:
+                arguments.extend(['--min-length', str(min_length)])
+            if min_new_tokens is not None:
+                arguments.extend(['--min-new-tokens', str(min_new_tokens)])
+            if max_new_tokens is not None:
+                arguments.extend(['--max-new-tokens', str(max_new_tokens)])
+            if do_sample:
+                arguments.append('--do-sample')
+            if bad_words_ids is not None:
+                arguments.extend(['--bad-words-ids', bad_words_ids])
+            if forced_bos_token_id is not None:
+                arguments.extend(['--forced-bos-token-id', str(forced_bos_token_id)])
+            if forced_eos_token_id is not None:
+                arguments.extend(['--forced-eos-token-id', str(forced_eos_token_id)])
+            return arguments
+
+        return self._run_job(model, prepare, 'result.json')
+
+    def exposed_summarize_code(
+        self,
+        text: str,
+        max_length: int = 256,
+        min_length: int = 1,
+        num_beams: int = 5,
+        early_stopping: bool | None = None,
+        length_penalty: float = 2.0,
+        no_repeat_ngram_size: int = 3,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_p: float = 0.9,
+        top_k: int = 50,
+        repetition_penalty: float = 1.0,
+        encoder_no_repeat_ngram_size: int = 0,
+        max_new_tokens: int | None = None,
+        min_new_tokens: int | None = None,
+        bad_words_ids: str | None = None,
+        forced_bos_token_id: int | None = None,
+        forced_eos_token_id: int | None = None,
+        remove_invalid_values: bool | None = None,
+    ) -> bytes:
+        if not isinstance(text, str):
+            raise ValueError('text must be a str')
+        text = validate_text(text)
+        if not text.strip():
+            raise ValueError('text must not be empty')
+        validate_int(max_length, 1, 2000, 'max_length')
+        validate_int(min_length, 0, 2000, 'min_length')
+        validate_int(num_beams, 1, 20, 'num_beams')
+        if early_stopping is not None:
+            validate_bool(early_stopping, 'early_stopping')
+        validate_float(length_penalty, -10.0, 10.0, 'length_penalty')
+        validate_int(no_repeat_ngram_size, 0, 100, 'no_repeat_ngram_size')
+        validate_bool(do_sample, 'do_sample')
+        validate_float(temperature, 0.01, 100.0, 'temperature')
+        validate_float(top_p, 0.0, 1.0, 'top_p')
+        validate_int(top_k, 0, 1000, 'top_k')
+        validate_float(repetition_penalty, 0.5, 50.0, 'repetition_penalty')
+        validate_int(encoder_no_repeat_ngram_size, 0, 100, 'encoder_no_repeat_ngram_size')
+        if max_new_tokens is not None:
+            validate_int(max_new_tokens, 1, 2000, 'max_new_tokens')
+        if min_new_tokens is not None:
+            validate_int(min_new_tokens, 0, 2000, 'min_new_tokens')
+        bad_words_ids = validate_bad_words_ids(bad_words_ids, CODET5_VOCAB_SIZE - 1)
+        if forced_bos_token_id is not None:
+            validate_int(forced_bos_token_id, 0, CODET5_VOCAB_SIZE - 1, 'forced_bos_token_id')
+        if forced_eos_token_id is not None:
+            validate_int(forced_eos_token_id, 0, CODET5_VOCAB_SIZE - 1, 'forced_eos_token_id')
+        if remove_invalid_values is not None:
+            validate_bool(remove_invalid_values, 'remove_invalid_values')
+        model = find_model_by_method('summarize_code')
+
+        def prepare(in_dir: Path, output_path: Path) -> list[str]:
+            input_path = in_dir / 'input.txt'
+            input_path.write_text(text, encoding='utf-8')
+            arguments = [
+                '--input', str(input_path),
+                '--output', str(output_path),
+                '--max-length', str(max_length),
+                '--min-length', str(min_length),
+                '--num-beams', str(num_beams),
+                '--length-penalty', str(length_penalty),
+                '--no-repeat-ngram-size', str(no_repeat_ngram_size),
+                '--temperature', str(temperature),
+                '--top-p', str(top_p),
+                '--top-k', str(top_k),
+                '--repetition-penalty', str(repetition_penalty),
+                '--encoder-no-repeat-ngram-size', str(encoder_no_repeat_ngram_size),
+            ]
+            if early_stopping is not None:
+                arguments.extend(['--early-stopping', str(early_stopping).lower()])
+            if do_sample:
+                arguments.append('--do-sample')
+            if max_new_tokens is not None:
+                arguments.extend(['--max-new-tokens', str(max_new_tokens)])
+            if min_new_tokens is not None:
+                arguments.extend(['--min-new-tokens', str(min_new_tokens)])
+            if bad_words_ids is not None:
+                arguments.extend(['--bad-words-ids', bad_words_ids])
+            if forced_bos_token_id is not None:
+                arguments.extend(['--forced-bos-token-id', str(forced_bos_token_id)])
+            if forced_eos_token_id is not None:
+                arguments.extend(['--forced-eos-token-id', str(forced_eos_token_id)])
+            if remove_invalid_values is not None:
+                arguments.extend(['--remove-invalid-values', str(remove_invalid_values).lower()])
+            return arguments
+
+        return self._run_job(model, prepare, 'result.json')
+
+    def exposed_decide(
+        self,
+        situation: str,
+        questions: str,
+        device: str = 'cpu',
+        temperature: float | None = None,
+    ) -> bytes:
+        if not isinstance(situation, str):
+            raise ValueError('situation must be a str')
+        situation = validate_text(situation)
+        if not situation.strip():
+            raise ValueError('situation must not be empty')
+        if not isinstance(questions, str):
+            raise ValueError('questions must be a str')
+        questions = validate_text(questions)
+        validate_choice(device, DEVICES, 'device')
+        if temperature is not None:
+            validate_float(temperature, 0.01, 10.0, 'temperature')
+        parsed = validate_questions(questions)
+        model = find_model_by_method('decide')
+
+        def prepare(in_dir: Path, output_path: Path) -> list[str]:
+            input_path = in_dir / 'input.json'
+            input_path.write_text(
+                json.dumps({'situation': situation, 'questions': parsed}, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            arguments = ['--input', str(input_path), '--output', str(output_path), '--device', device]
+            if temperature is not None:
+                arguments.extend(['--temperature', str(temperature)])
+            return arguments
+
+        return self._run_job(model, prepare, 'result.json')
+
+    def exposed_segment_text(
+        self,
+        text: str,
+        device: str = 'cpu',
+        threshold: float | None = None,
+    ) -> bytes:
+        if not isinstance(text, str):
+            raise ValueError('text must be a str')
+        text = validate_text(text)
+        if not text.strip():
+            raise ValueError('text must not be empty')
+        validate_choice(device, DEVICES, 'device')
+        if threshold is not None:
+            validate_float(threshold, 0.0, 1.0, 'threshold')
+        model = find_model_by_method('segment_text')
+
+        def prepare(in_dir: Path, output_path: Path) -> list[str]:
+            input_path = in_dir / 'input.txt'
+            input_path.write_text(text, encoding='utf-8')
+            arguments = ['--input', str(input_path), '--output', str(output_path), '--device', device]
+            if threshold is not None:
+                arguments.extend(['--threshold', str(threshold)])
+            return arguments
 
         return self._run_job(model, prepare, 'result.json')
 

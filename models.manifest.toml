@@ -61,3 +61,43 @@ method = "detect_scenes"
 cli = "models/transnetv2/cli.py"
 python = "models/transnetv2/.venv/bin/python"
 timeout_seconds = 7200
+
+[[models]]
+name = "rubert-sts"
+enabled = true
+method = "compare_texts"
+cli = "models/rubert-sts/cli.py"
+python = "models/rubert-sts/.venv/bin/python"
+timeout_seconds = 1800
+
+[[models]]
+name = "rutextseg"
+enabled = true
+method = "segment_text"
+cli = "models/rutextseg/cli.py"
+python = "models/rutextseg/.venv/bin/python"
+timeout_seconds = 7200
+
+[[models]]
+name = "fredt5-summarizer"
+enabled = true
+method = "summarize_text"
+cli = "models/fredt5-summarizer/cli.py"
+python = "models/fredt5-summarizer/.venv/bin/python"
+timeout_seconds = 7200
+
+[[models]]
+name = "codet5-multi-sum"
+enabled = true
+method = "summarize_code"
+cli = "models/codet5-multi-sum/cli.py"
+python = "models/codet5-multi-sum/.venv/bin/python"
+timeout_seconds = 3600
+
+[[models]]
+name = "migom-4b"
+enabled = true
+method = "decide"
+cli = "models/migom-4b/cli.py"
+python = "models/migom-4b/.venv/bin/python"
+timeout_seconds = 7200
